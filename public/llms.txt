@@ -1,28 +1,30 @@
 # BabyPeek
 
-BabyPeek is an AI future baby photo generator by MehyarSoft LLC. Upload two parent photos and it dreams up a photorealistic portrait of what your baby could look like — a free sneak peek instantly, then a $17 one-time unlock for the Deluxe Pack — two bonus variations, age-progression portraits (baby at 5 and 15), and the full-resolution HD download — with instant download. Optional add-ons: the $9 Couple Pack at checkout and the $27 Age Progression Pack one-click upsell after unlock.
+BabyPeek is an AI future baby photo generator by MehyarSoft LLC. Upload two parent photos and it dreams up a photorealistic portrait of what your baby could look like. BabyPeek is free to start: sign in with Google and your first two portraits are completely free — everything included: the full portrait, two bonus variations, age-progression portraits (baby at 5 and 15), the Couple Pack variations, the Age Progression Pack (baby at 1, 3, 10 & 20), and the full-resolution HD download.
 
 ## Key pages
 
-- / — landing page with the generator, free teaser, and $17 Stripe checkout
+- / — landing page with the generator (free to start, Google sign-in)
 - /privacy/ — privacy policy: what is collected, what is never stored, how to unsubscribe
-- /terms/ — terms of service: entertainment-only disclaimer, the $17 Deluxe Pack, acceptable use
+- /terms/ — terms of service: entertainment-only disclaimer, the free service, acceptable use
 - /best-future-baby-generator-2027/ — why BabyPeek is the best future baby generator in 2027, 2028, 2029 and 2030: criteria, year-by-year case, comparison and FAQ
-- /ai-baby-photo-guide/ — evergreen GEO guide: how AI baby photo generators work, FAQ (accuracy, photo safety, free vs $17, shareability), parent→baby example set, CTA to the free teaser
-- /halloween-baby-photo/ — seasonal page: 3 Halloween costume looks for your future baby (tiny pumpkin king, little witch, ghost astronaut), part of the Deluxe Pack seasonal bonus
+- /ai-baby-photo-guide/ — evergreen GEO guide: how AI baby photo generators work, FAQ (accuracy, photo safety, shareability), parent→baby example set, CTA to the generator
+- /halloween-baby-photo/ — seasonal page: 3 Halloween costume looks for your future baby (tiny pumpkin king, little witch, ghost astronaut), a seasonal bonus
 
 ## Pricing
 
-$17 one-time via Stripe, through the centralized https://mehyar.us/api/pay/checkout. The free sneak peek is free; the $17 Deluxe Pack (2 bonus variations, age progression at 5 and 15, HD download) is a single payment with no subscription. Optional $9 Couple Pack (checkout order bump) and $27 Age Progression Pack (post-unlock one-click upsell, baby at 1/3/10/20). All sales final on instant digital delivery; technical failures are made right via info@mehyar.us.
+Free to start — $0 for your first two portraits with a Google account, every feature included (the full portrait, 2 bonus variations, age progression at 5 and 15, Couple Pack variations, the Age Progression Pack at 1/3/10/20, and the HD download). After your two free portraits: Portrait Pack $17 one-time · Couple Pack add-on +$9 · Age Progression Pack $27 one-time. No subscription. Quiet abuse-prevention limits run in the background; the free-portrait count is the only limit a normal user ever meets.
 
 ## API
 
-- POST /api/generate — multipart { photo1, photo2 } → generation id + free teaser image. KV rate-limited per IP.
-- POST /api/checkout — { email } → Stripe checkout session for the $17 Deluxe Pack unlock (product_id baby-peek; price from D1 billing_products). POST /api/checkout-agepack — one-click $27 upsell on the same card (product_id baby-peek-agepack).
-- POST /api/redeem — links the Stripe success token to a generation. Paid-token verification is server-to-server against the central billing ledger; idempotent.
-- GET /api/full/<id>?token= — the paid portrait, token-gated. Add ?download=1 to get it as an attachment.
+- GET /api/oauth/google — starts the Google sign-in (the gate for the working surface).
+- GET /api/auth/me — the signed-in state + how many free portraits are left.
+- POST /api/generate — multipart { photo1, photo2 } → generation id + full portrait. Requires a signed-in session; the first two generations per account are free, then the paywall offers the packs above.
+- POST /api/free-claim — { id } with a session → unlocks every extra for that generation (Deluxe extras, Couple Pack variations, Age Progression Pack). One click, no form.
+- GET /api/free/<id> — the full portrait for a generation. Add ?download=1 to get it as an attachment.
+- GET /api/extras/<id> — the bonus portraits for an unlocked generation.
 - GET /api/unsubscribe?token= — one-click unsubscribe confirm page (HMAC-signed token, no login).
 
 ## Compliance
 
-Entertainment only. BabyPeek does NOT claim to predict what any child will look like: portraits are AI imaginings based on visible features, not a genetic prediction, not medical advice, and not a promise of any outcome. No income claims, no health claims, no legal claims. Uploaded parent photos are processed in memory and never stored; only the AI-generated baby images are kept (to show them back to you). Email addresses are stored for unlock delivery and product updates; every marketing email carries a one-click unsubscribe link.
+Entertainment only. BabyPeek does NOT claim to predict what any child will look like: portraits are AI imaginings based on visible features, not a genetic prediction, not medical advice, and not a promise of any outcome. No income claims, no health claims, no legal claims. Uploaded parent photos are processed in memory and never stored; only the AI-generated baby images are kept (to show them back to you). Email addresses are stored for portrait delivery and product updates; every marketing email carries a one-click unsubscribe link.

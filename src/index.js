@@ -24,6 +24,339 @@ const FREE_FIRST = false;
 const FREE_PER_IP_PER_24H = 1;
 const FREE_ALARM_PER_DAY = 200; // soft alarm threshold (see recordFreeMetrics)
 
+// ── FREE SWEEP (Mayor's order 2026-12-01): FREE_MODE — fully free ──────
+// When FREE_MODE is on, every feature is free: full portrait, Deluxe
+// extras (v1/v2/age5/age15), Couple Pack variations (v3/v4) and the Age
+// Progression Pack (a1/a3/a10/a20). The paid checkout/upsell/redeem code
+// below is PRESERVED untouched behind this flag (reversible) — it is
+// simply not reached by the free frontend flow. Legacy paid returns
+// (?token= redeem, ?agepack_token=) keep working for past buyers.
+// RETROFIT (2026-12-03): the front door is now the FREEMIUM SIGN-IN GATE
+// (see the gate section below) — Sign in with Google + 2 free generations
+// + the paywall on the SKUs above. The Dec 1–2 caps survive only as
+// silent backstops: the global daily breaker (FREE_ALARM_PER_DAY free
+// renders in free_metrics) is read by the gate, and freeGrantCheck below
+// is retained as legacy plumbing (no longer the gate).
+const FREE_MODE = true;
+const FREE_ANON_PER_DAY = 2;
+const FREE_VERIFIED_PER_DAY = 6;
+
+// Injection screen for the text inputs that exist (email / claim fields).
+// BabyPeek has NO free-text prompt field: the vision/FLUX prompts are
+// server-built from model-derived photo traits, which are treated as
+// data only (never concatenated as instructions from the user).
+const INJECTION_PATTERNS = [
+  /ignore\s+(all\s+|the\s+)?(previous|prior|above)\s+instructions/i,
+  /disregard\s+(all\s+|the\s+)?(previous|prior|above)/i,
+  /system\s+prompt/i,
+  /you\s+are\s+now\s+/i,
+  /<\s*script/i,
+  /javascript\s*:/i,
+  /\bunion\s+select\b/i,
+  /\bdrop\s+table\b/i,
+  /';\s*--/,
+  /\bprompt\s+injection\b/i,
+];
+function looksLikeInjection(v) {
+  const t = String(v == null ? "" : v);
+  if (t.length > 320) return true;
+  return INJECTION_PATTERNS.some((re) => re.test(t));
+}
+
+// ── FREEMIUM SIGN-IN GATE (retrofit 2026-12-03 — fleet pattern) ────────
+// Instantiation of product-chief-of-staff/free-sweep/SIGNIN-GATE-PATTERN.md
+// (Mayor's orders 2026-12-03: sign-in gate + freemium refinement + specs +
+// Clarifications A/B + Add-ons C/D), adapted to this Worker: the gate
+// tables live in the hub D1 (BILLING_DB = mehyar_leads_prod, already bound
+// read/write for the paid-token verification).
+//
+// Model: the product presents as free. The working surface (POST
+// /api/generate) requires Sign in with Google — anonymous visitors get the
+// marketing pages + the example gallery (the teaser). A signed-in user
+// gets THE FULL PRODUCT (portrait + Deluxe extras + Couple Pack + Age
+// Progression Pack — no feature-walling) for FREE_USES generations
+// (default 2); the count is the only difference between free and paid.
+// After the allowance the PAYWALL (the pre-existing paid SKUs, prices
+// untouched) is the control. Covered = the account holds a paid
+// billing_payments row for a BabyPeek SKU (the same central ledger
+// /api/redeem verifies against). Silent backstops behind the meter:
+// per-IP hourly cap (in the handler), per-account daily budget (the old
+// verified-tier number, 6/day), and the global daily free-render breaker
+// (free_metrics, FREE_ALARM_PER_DAY).
+const GATE_PRODUCT = "babypeek";
+const GATE_BRAND = "babypeek";
+const USE_ACTION = "generation";
+const COVERED_ACTION = "generation_covered";
+const SESSION_COOKIE = "bp_acct";
+const OAUTH_COOKIE = "__Host-bp_oauth";
+const GOOGLE_CLIENT_ID_DEFAULT =
+  "254702188444-gqo157cr97kcaf1l8oko12i7tvg50bpm.apps.googleusercontent.com";
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days, sliding
+const SESSION_REFRESH_MS = 15 * 24 * 60 * 60 * 1000; // refresh when <15d remain
+const ACCOUNT_DAILY_BUDGET = 6; // counted uses/day/account (silent backstop)
+const PAYWALL_SKUS = [
+  { product_id: "baby-peek", name: "BabyPeek Portrait Pack", price: 17 },
+  { product_id: "baby-peek-bump", name: "Couple Pack add-on", price: 9 },
+  { product_id: "baby-peek-agepack", name: "Age Progression Pack", price: 27 },
+];
+
+function gateFreeUses(env) {
+  const n = parseInt(String((env && env.FREE_USES) || ""), 10);
+  return Number.isFinite(n) && n > 0 ? n : 2;
+}
+function googleClientId(env) {
+  return (env && env.GOOGLE_CLIENT_ID) || GOOGLE_CLIENT_ID_DEFAULT;
+}
+function googleConfigured(env) {
+  // The client id is public (defaulted in code, the fleet pattern); the
+  // secret is the only env-bound value. Fail closed without it.
+  return !!(env && env.GOOGLE_CLIENT_SECRET);
+}
+
+let gateTablesReady = false;
+async function ensureGateTables(db) {
+  if (gateTablesReady) return;
+  await db.exec(
+    "CREATE TABLE IF NOT EXISTS product_usage (" +
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, product TEXT NOT NULL, email TEXT NOT NULL, " +
+      "action TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), meta TEXT);" +
+      "CREATE INDEX IF NOT EXISTS idx_product_usage_pe ON product_usage(product, email);" +
+      "CREATE TABLE IF NOT EXISTS product_sessions (" +
+      "id TEXT PRIMARY KEY, product TEXT NOT NULL, email TEXT NOT NULL, " +
+      "created_at INTEGER NOT NULL, exp INTEGER NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS product_oauth_states (" +
+      "state_hash TEXT PRIMARY KEY, product TEXT NOT NULL, verifier TEXT NOT NULL, " +
+      "return_to TEXT NOT NULL DEFAULT '/', expires_at INTEGER NOT NULL);"
+  );
+  gateTablesReady = true;
+}
+
+function parseCookies(request) {
+  const out = {};
+  const raw = request.headers.get("cookie") || "";
+  for (const part of raw.split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+function randomB64url(n) {
+  return b64urlEncode(crypto.getRandomValues(new Uint8Array(n)));
+}
+function sessionCookieHeader(rawId, maxAgeSecs) {
+  return SESSION_COOKIE + "=" + rawId + "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=" + maxAgeSecs;
+}
+function clearSessionCookieHeader() {
+  return SESSION_COOKIE + "=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0";
+}
+
+// Identity = capture. Called ONLY from the OAuth callback, where the
+// email is Google-verified. Writes subscribers_global (hub) with brand
+// attribution; the central email_contact mirror happens in the callback
+// via syncCentralContact (source 'google-signin').
+async function upsertIdentity(db, email, name, googleSub) {
+  await db
+    .prepare(
+      "INSERT INTO subscribers_global (email, brand, name, status, attribution_json) VALUES (?, ?, ?, 'subscribed', ?) " +
+        "ON CONFLICT(email, brand) DO UPDATE SET name = excluded.name, attribution_json = excluded.attribution_json, " +
+        "status = CASE WHEN subscribers_global.unsubscribed = 1 THEN subscribers_global.status ELSE 'subscribed' END, " +
+        "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+    )
+    .bind(
+      email,
+      GATE_BRAND,
+      name || null,
+      JSON.stringify({ source: "google-signin", google_sub: googleSub || null })
+    )
+    .run()
+    .catch(() => {});
+}
+
+async function createAccountSession(db, email) {
+  await ensureGateTables(db);
+  const raw = randomB64url(32);
+  const id = await sha256Hex(raw);
+  const now = Date.now();
+  await db
+    .prepare("INSERT INTO product_sessions (id, product, email, created_at, exp) VALUES (?, ?, ?, ?, ?)")
+    .bind(id, GATE_PRODUCT, email, now, now + SESSION_TTL_MS)
+    .run();
+  db.prepare("DELETE FROM product_sessions WHERE exp < ?").bind(now).run().catch(() => {});
+  return raw;
+}
+
+// Returns { email } for a valid bp_acct session cookie, else null.
+// Slides the expiry (30-day window, refreshed when <15 days remain).
+async function readAccountSession(request, env) {
+  try {
+    const db = env && env.BILLING_DB;
+    if (!db) return null;
+    const raw = parseCookies(request)[SESSION_COOKIE];
+    if (!raw) return null;
+    await ensureGateTables(db);
+    const id = await sha256Hex(raw);
+    const row = await db
+      .prepare("SELECT email, exp FROM product_sessions WHERE id = ? AND product = ?")
+      .bind(id, GATE_PRODUCT)
+      .first();
+    if (!row) return null;
+    const now = Date.now();
+    if (now > Number(row.exp)) return null;
+    if (Number(row.exp) - now < SESSION_REFRESH_MS) {
+      await db
+        .prepare("UPDATE product_sessions SET exp = ? WHERE id = ?")
+        .bind(now + SESSION_TTL_MS, id)
+        .run()
+        .catch(() => {});
+    }
+    return { email: String(row.email) };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function destroyAccountSession(request, env) {
+  try {
+    const db = env && env.BILLING_DB;
+    if (!db) return;
+    const raw = parseCookies(request)[SESSION_COOKIE];
+    if (!raw) return;
+    const id = await sha256Hex(raw);
+    await db
+      .prepare("DELETE FROM product_sessions WHERE id = ? AND product = ?")
+      .bind(id, GATE_PRODUCT)
+      .run()
+      .catch(() => {});
+  } catch (e) {
+    /* sign-out is best-effort on the row; the cookie is always cleared */
+  }
+}
+
+async function countUses(db, email) {
+  const row = await db
+    .prepare("SELECT COUNT(*) AS c FROM product_usage WHERE product = ? AND email = ? AND action = ?")
+    .bind(GATE_PRODUCT, email, USE_ACTION)
+    .first()
+    .catch(() => null);
+  return row ? Number(row.c) || 0 : 0;
+}
+
+async function countUsesToday(db, email) {
+  const row = await db
+    .prepare(
+      "SELECT COUNT(*) AS c FROM product_usage WHERE product = ? AND email = ? AND action = ? AND created_at >= datetime('now','start of day')"
+    )
+    .bind(GATE_PRODUCT, email, USE_ACTION)
+    .first()
+    .catch(() => null);
+  return row ? Number(row.c) || 0 : 0;
+}
+
+async function recordUse(db, email, action, meta) {
+  await db
+    .prepare("INSERT INTO product_usage (product, email, action, meta) VALUES (?, ?, ?, ?)")
+    .bind(GATE_PRODUCT, email, action, meta ? JSON.stringify(meta) : null)
+    .run()
+    .catch(() => {});
+}
+
+// A failed generation must not consume the allowance: runFreePipeline's
+// error path deletes the use recorded at insert (matched by gid in meta).
+async function deleteUse(db, gid) {
+  await db
+    .prepare("DELETE FROM product_usage WHERE product = ? AND meta LIKE ?")
+    .bind(GATE_PRODUCT, '%"gid":"' + gid + '"%')
+    .run()
+    .catch(() => {});
+}
+
+// Covered = the account holds a PAID billing row for any BabyPeek SKU in
+// the central ledger (the same billing_payments table /api/redeem and
+// /api/agepack-redeem verify tokens against).
+async function isCovered(db, email) {
+  const row = await db
+    .prepare(
+      "SELECT id FROM billing_payments WHERE email = ? AND status = 'paid' AND product_id IN ('baby-peek','baby-peek-bump','baby-peek-agepack') LIMIT 1"
+    )
+    .bind(email)
+    .first()
+    .catch(() => null);
+  return !!row;
+}
+
+async function gateEntitlement(db, env, email) {
+  await ensureGateTables(db);
+  const covered = await isCovered(db, email);
+  const uses = await countUses(db, email);
+  const total = gateFreeUses(env);
+  return { covered, uses, free_uses: total, left: covered ? null : Math.max(0, total - uses) };
+}
+
+// Global daily free-render breaker (silent backstop): free_metrics in
+// the product DB counts every free-pipeline render; at FREE_ALARM_PER_DAY
+// the gate refuses new generations for the day.
+async function globalBreakerTripped(env) {
+  try {
+    const day = new Date().toISOString().slice(0, 10);
+    const gm = await env.BABYPEEK_DB.prepare("SELECT renders FROM free_metrics WHERE day=?").bind(day).first();
+    return !!(gm && gm.renders >= FREE_ALARM_PER_DAY);
+  } catch {
+    return false;
+  }
+}
+
+function safeNextPath(raw) {
+  const next = String(raw || "/");
+  return next.startsWith("/") && !next.startsWith("//") && !next.includes("\\") && !/[\r\n]/.test(next)
+    ? next
+    : "/";
+}
+
+// --- Google ID-token verification (JWKS, the AI Mechanic pattern) -------
+const GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
+const GOOGLE_ISSUERS = ["https://accounts.google.com", "accounts.google.com"];
+let jwksCache = null;
+async function getGoogleKey(kid) {
+  if (!jwksCache || Date.now() - jwksCache.fetchedAt > 3600000) {
+    const res = await fetch(GOOGLE_JWKS_URL);
+    if (!res.ok) throw new Error("jwks_fetch_failed");
+    const data = await res.json();
+    jwksCache = { keys: data.keys || [], fetchedAt: Date.now() };
+  }
+  return jwksCache.keys.find((k) => k.kid === kid) || null;
+}
+function b64urlDecodeJson(input) {
+  return JSON.parse(new TextDecoder().decode(b64urlDecode(input)));
+}
+async function verifyGoogleIdToken(idToken, clientId) {
+  const parts = String(idToken || "").split(".");
+  if (parts.length !== 3) throw new Error("bad_token");
+  const header = b64urlDecodeJson(parts[0]);
+  if (header.alg !== "RS256" || !header.kid) throw new Error("bad_header");
+  const jwk = await getGoogleKey(header.kid);
+  if (!jwk) throw new Error("unknown_kid");
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    { kty: "RSA", n: jwk.n, e: jwk.e, alg: "RS256", use: "sig" },
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["verify"]
+  );
+  const ok = await crypto.subtle.verify(
+    { name: "RSASSA-PKCS1-v1_5" },
+    key,
+    b64urlDecode(parts[2]),
+    new TextEncoder().encode(parts[0] + "." + parts[1])
+  );
+  if (!ok) throw new Error("bad_signature");
+  const claims = b64urlDecodeJson(parts[1]);
+  if (!GOOGLE_ISSUERS.includes(claims.iss)) throw new Error("bad_issuer");
+  if (claims.aud !== clientId) throw new Error("bad_audience");
+  if (!claims.exp || Date.now() > Number(claims.exp) * 1000) throw new Error("expired");
+  if (!claims.email || claims.email_verified !== true) throw new Error("email_unverified");
+  return claims;
+}
+
 // ── Halloween seasonal mode (2026-10-08 — staged-spec fire condition 2) ─
 // HALLOWEEN_MODE=true adds 3 Halloween costume variations (c1/c2/c3: tiny
 // pumpkin king / little witch / ghost astronaut) to the Deluxe Pack bonus
@@ -90,27 +423,31 @@ async function sha256Hex(s) {
 // On grant, the KV key is marked immediately; runFreePipeline releases it
 // again if the pipeline ERRORS, so a failed render doesn't burn the grant.
 async function freeGrantCheck(env, db, ip) {
-  const day = new Date().toISOString().slice(0, 10); // UTC day
-  if (env.FREE_KV) {
-    try {
-      const key = "free:" + day + ":" + (await sha256Hex(ip));
-      if (await env.FREE_KV.get(key))
-        return { ok: false, reason: "free_limit" };
-      return { ok: true, key };
-    } catch {
-      /* fall through to D1 */
-    }
-  }
-  const dayAgo = Math.floor(Date.now() / 1000) - 86400;
+  // FREE_MODE count-based daily caps (supersedes the 1/24h KV grant):
+  // count today's non-error free generations for this IP in D1 (UTC day).
+  // Failed renders (status='error') do not consume quota. Verified =
+  // this IP already has an email-captured generation.
+  const dayStart = Math.floor(Date.parse(new Date().toISOString().slice(0, 10) + "T00:00:00Z") / 1000);
   const cnt = await db
-    .prepare(
-      "SELECT COUNT(*) AS n FROM generations WHERE ip=? AND created_at>? AND tier='free'"
-    )
-    .bind(ip, dayAgo)
+    .prepare("SELECT COUNT(*) AS n FROM generations WHERE ip=? AND created_at>=? AND tier='free' AND status!='error'")
+    .bind(ip, dayStart)
     .first();
-  if (cnt && cnt.n >= FREE_PER_IP_PER_24H)
-    return { ok: false, reason: "free_limit" };
-  return { ok: true, key: null };
+  const used = (cnt && cnt.n) || 0;
+  const ver = await db
+    .prepare("SELECT COUNT(*) AS n FROM generations WHERE ip=? AND email IS NOT NULL AND email!=''")
+    .bind(ip)
+    .first();
+  const verified = !!(ver && ver.n > 0);
+  const cap = verified ? FREE_VERIFIED_PER_DAY : FREE_ANON_PER_DAY;
+  // Global daily spend breaker (free_metrics renders counter).
+  try {
+    const day = new Date().toISOString().slice(0, 10);
+    const gm = await db.prepare("SELECT renders FROM free_metrics WHERE day=?").bind(day).first();
+    if (gm && gm.renders >= FREE_ALARM_PER_DAY)
+      return { ok: false, reason: "global_limit", verified, used, cap };
+  } catch { /* metrics table is best-effort */ }
+  if (used >= cap) return { ok: false, reason: "free_limit", verified, used, cap };
+  return { ok: true, key: null, verified, used, cap };
 }
 
 async function freeGrantMark(env, key, id) {
@@ -206,6 +543,8 @@ async function ensureFunnelColumns(db) {
       await db.prepare("ALTER TABLE generations ADD COLUMN agepack_status TEXT NOT NULL DEFAULT 'none'").run();
     if (!cols.has("agepack_json"))
       await db.prepare("ALTER TABLE generations ADD COLUMN agepack_json TEXT").run();
+    if (!cols.has("free_claimed"))
+      await db.prepare("ALTER TABLE generations ADD COLUMN free_claimed INTEGER NOT NULL DEFAULT 0").run();
   } catch (e) {
     console.error("ensureFunnelColumns note: " + String((e && e.message) || e).slice(0, 120));
   }
@@ -524,6 +863,9 @@ async function runFreePipeline(env, id, b64a, b64b, grantKey) {
       .run();
     // Failed render must not burn the user's free grant.
     await freeGrantRelease(env, grantKey);
+    // Freemium gate: a failed generation must not consume the allowance
+    // either — delete the use recorded at insert (hub D1, matched by gid).
+    if (env.BILLING_DB) await deleteUse(env.BILLING_DB, id);
   }
 }
 
@@ -740,7 +1082,27 @@ async function handleApi(request, env, ctx) {
       if (f.size === 0 || f.size > MAX_PHOTO_BYTES)
         return json({ ok: false, error: "bad_size_" + name }, 400);
     }
+    // Render-source attribution (E18 measurement): first-touch utm/src
+    // threaded from the page at upload time. Sanitized, non-identifying,
+    // nullable. The injection screen runs BEFORE the gate (fleet battery
+    // order: an injection probe is refused 400 whoever sends it).
+    let src = null;
+    {
+      const raw = String(form.get("src") || "");
+      if (looksLikeInjection(raw)) return json({ ok: false, error: "input_rejected" }, 400);
+      const clean = raw.replace(/[^a-zA-Z0-9_.\-]/g, "").slice(0, 64);
+      if (clean) src = clean;
+    }
+
+    // ── FREEMIUM GATE (2026-12-03): the working surface requires a
+    // signed-in session. Anonymous = the marketing pages + example
+    // gallery (the teaser) only.
+    const session = await readAccountSession(request, env);
+    if (!session) return json({ ok: false, error: "signin_required" }, 401);
+    const email = session.email;
+
     const ip = clientIp(request);
+    // Silent backstop: per-IP hourly generation cap (pre-existing).
     const hourAgo = Math.floor(Date.now() / 1000) - 3600;
     const cnt = await db
       .prepare("SELECT COUNT(*) AS n FROM generations WHERE ip=? AND created_at>?")
@@ -749,46 +1111,51 @@ async function handleApi(request, env, ctx) {
     if (cnt && cnt.n >= RATE_LIMIT_PER_HOUR)
       return json({ ok: false, error: "rate_limited" }, 429);
 
-    // Free-first ladder: 1 free render per IP per 24h (abuse guard).
-    let grant = { ok: true, key: null };
-    if (FREE_FIRST) {
-      grant = await freeGrantCheck(env, db, ip);
-      if (!grant.ok)
-        return json(
-          {
-            ok: false,
-            error: "free_limit",
-            message:
-              "That's your free portrait for today — come back tomorrow, or unlock the Deluxe Pack below.",
-          },
-          429
-        );
-    }
+    // Entitlement order (pattern piece 5): covered → allowance → paywall.
+    const hub = env.BILLING_DB;
+    const ent = await gateEntitlement(hub, env, email);
+    if (!ent.covered && ent.uses >= ent.free_uses)
+      return json(
+        {
+          ok: false,
+          error: "paywall",
+          uses_used: ent.uses,
+          free_uses: ent.free_uses,
+          buy: PAYWALL_SKUS,
+        },
+        402
+      );
+    // Silent backstops behind the meter (never the user-facing limit):
+    // per-account daily budget on counted uses + the global daily
+    // free-render breaker.
+    if (!ent.covered && (await countUsesToday(hub, email)) >= ACCOUNT_DAILY_BUDGET)
+      return json({ ok: false, error: "daily_budget" }, 429);
+    if (await globalBreakerTripped(env))
+      return json({ ok: false, error: "global_limit" }, 429);
 
     const id = newId();
     const now = Math.floor(Date.now() / 1000);
-    // Render-source attribution (E18 measurement): first-touch utm/src threaded
-    // from the page at upload time. Sanitized, non-identifying, nullable.
-    let src = null;
-    try {
-      const raw = String(form.get("src") || "");
-      const clean = raw.replace(/[^a-zA-Z0-9_.\-]/g, "").slice(0, 64);
-      if (clean) src = clean;
-    } catch (e) { /* ignore — src is best-effort */ }
     const [b1, b2] = await Promise.all([
       f1.arrayBuffer().then((b) => new Uint8Array(b)),
       f2.arrayBuffer().then((b) => new Uint8Array(b)),
     ]);
     await db
       .prepare(
-        "INSERT INTO generations (id, created_at, ip, status, tier, src) VALUES (?, ?, ?, 'processing', ?, ?)"
+        "INSERT INTO generations (id, created_at, ip, status, tier, src, email) VALUES (?, ?, ?, 'processing', 'free', ?, ?)"
       )
-      .bind(id, now, ip, FREE_FIRST ? "free" : "paid", src)
+      .bind(id, now, ip, src, email)
       .run();
-    if (grant.key) await freeGrantMark(env, grant.key, id);
-    if (FREE_FIRST) ctx.waitUntil(runFreePipeline(env, id, bytesToB64(b1), bytesToB64(b2), grant.key));
-    else ctx.waitUntil(runPipeline(env, id, bytesToB64(b1), bytesToB64(b2)));
-    return json({ ok: true, id, free: FREE_FIRST });
+    // The use is recorded at insert; runFreePipeline's error path deletes
+    // it again, so failed generations never consume the allowance.
+    await recordUse(hub, email, ent.covered ? COVERED_ACTION : USE_ACTION, { gid: id });
+    ctx.waitUntil(runFreePipeline(env, id, bytesToB64(b1), bytesToB64(b2), null));
+    return json({
+      ok: true,
+      id,
+      free: true,
+      covered: ent.covered,
+      uses_left: ent.covered ? null : Math.max(0, ent.free_uses - ent.uses - 1),
+    });
   }
 
   // GET /api/free/<id> — the free first render (full portrait, no token).
@@ -804,12 +1171,13 @@ async function handleApi(request, env, ctx) {
       return json({ ok: false, error: "not_ready" }, 404);
     const obj = await env.BABYPEEK_R2.get(row.full_key);
     if (!obj) return json({ ok: false, error: "missing" }, 404);
-    return new Response(obj.body, {
-      headers: {
-        "content-type": "image/jpeg",
-        "cache-control": "public, max-age=3600",
-      },
-    });
+    const fh = {
+      "content-type": "image/jpeg",
+      "cache-control": "public, max-age=3600",
+    };
+    if (url.searchParams.get("download") === "1")
+      fh["content-disposition"] = 'attachment; filename="babypeek-baby.jpg"';
+    return new Response(obj.body, { headers: fh });
   }
 
   // GET /api/status/<id>
@@ -843,6 +1211,8 @@ async function handleApi(request, env, ctx) {
       status: row.status,
       error: row.error || null,
       extras_status: extrasStatus,
+      agepack_status: row.agepack_status || "none",
+      claimed: !!row.email,
     });
   }
 
@@ -950,6 +1320,7 @@ async function handleApi(request, env, ctx) {
     const id = String(body.id || "");
     const email = String(body.email || "").toLowerCase().trim();
     if (!/^[0-9a-f]{32}$/.test(id)) return json({ ok: false, error: "bad_id" }, 400);
+    if (looksLikeInjection(body.email)) return json({ ok: false, error: "input_rejected" }, 400);
     if (!EMAIL_RE.test(email)) return json({ ok: false, error: "invalid_email" }, 400);
     await db.prepare("UPDATE generations SET email=? WHERE id=?").bind(email, id).run();
     // Mirror into the shared central contact store (best-effort).
@@ -965,9 +1336,73 @@ async function handleApi(request, env, ctx) {
   if (path === "/api/subscribe" && request.method === "POST") {
     const body = await request.json().catch(() => ({}));
     const email = String(body.email || "").toLowerCase().trim();
+    if (looksLikeInjection(body.email)) return json({ ok: false, error: "input_rejected" }, 400);
     if (!EMAIL_RE.test(email)) return json({ ok: false, error: "invalid_email" }, 400);
     ctx.waitUntil(syncCentralContact(env, email, "babypeek-homepage"));
     return json({ ok: true });
+  }
+
+  // POST /api/free-claim — FREE_MODE email-capture gate (free sweep,
+  // 2026-12-02). Body: { id, email, consent }. The email capture IS the
+  // gate: on a consented claim the generation is fully unlocked for free —
+  // Deluxe extras (already pre-generated by runFreePipeline), Couple Pack
+  // v3/v4 (bump_paid flipped on, free), and the Age Progression Pack is
+  // claimed + generated free. Captures mirror to the central contact
+  // store with source 'free-flip'. Paid code paths are untouched.
+  if (path === "/api/free-claim" && request.method === "POST") {
+    if (!FREE_MODE) return json({ ok: false, error: "not_free_mode" }, 403);
+    const body = await request.json().catch(() => ({}));
+    const id = String(body.id || "");
+    if (!/^[0-9a-f]{32}$/.test(id)) return json({ ok: false, error: "bad_id" }, 400);
+    await ensureFunnelColumns(db);
+    // Freemium gate (2026-12-03): a signed-in owner claims with ONE click
+    // — the verified Google identity replaces the typed email + consent
+    // form. The generation must belong to the session account (rows from
+    // the pre-gate era carry no email; the first signed-in claim takes
+    // ownership). The legacy typed-email path below stays as plumbing
+    // for pre-retrofit generations.
+    const claimSession = await readAccountSession(request, env);
+    if (claimSession) {
+      const row = await db.prepare("SELECT id, email, extras_status, agepack_status FROM generations WHERE id=?").bind(id).first();
+      if (!row) return json({ ok: false, error: "unknown_id" }, 404);
+      if (row.email && row.email !== claimSession.email)
+        return json({ ok: false, error: "not_owner" }, 403);
+      const email = claimSession.email;
+      await db.prepare("UPDATE generations SET email=?, free_claimed=1, bump_paid=1 WHERE id=?").bind(email, id).run();
+      const claim = await db
+        .prepare("UPDATE generations SET extras_status='processing' WHERE id=? AND extras_status IN ('none','error')")
+        .bind(id)
+        .run();
+      if (claim && claim.meta && claim.meta.changes === 1) ctx.waitUntil(runExtras(env, id));
+      let agepackStatus = row.agepack_status || "none";
+      if (await claimAgepack(db, id)) {
+        ctx.waitUntil(runAgepack(env, id));
+        agepackStatus = "processing";
+      }
+      return json({ ok: true, unlocked: true, extras_status: row.extras_status || "none", agepack_status: agepackStatus });
+    }
+    if (looksLikeInjection(body.email) || looksLikeInjection(body.name))
+      return json({ ok: false, error: "input_rejected" }, 400);
+    const email = String(body.email || "").toLowerCase().trim();
+    if (body.consent !== true) return json({ ok: false, error: "consent_required" }, 400);
+    if (!EMAIL_RE.test(email)) return json({ ok: false, error: "invalid_email" }, 400);
+    const row = await db.prepare("SELECT id, extras_status, agepack_status FROM generations WHERE id=?").bind(id).first();
+    if (!row) return json({ ok: false, error: "unknown_id" }, 404);
+    await db.prepare("UPDATE generations SET email=?, free_claimed=1, bump_paid=1 WHERE id=?").bind(email, id).run();
+    ctx.waitUntil(syncCentralContact(env, email, "free-flip"));
+    // Extras: claim + generate only if not already pre-generated/running.
+    const claim = await db
+      .prepare("UPDATE generations SET extras_status='processing' WHERE id=? AND extras_status IN ('none','error')")
+      .bind(id)
+      .run();
+    if (claim && claim.meta && claim.meta.changes === 1) ctx.waitUntil(runExtras(env, id));
+    // Agepack: free claim — same atomic claim the paid upsell used.
+    let agepackStatus = row.agepack_status || "none";
+    if (await claimAgepack(db, id)) {
+      ctx.waitUntil(runAgepack(env, id));
+      agepackStatus = "processing";
+    }
+    return json({ ok: true, unlocked: true, extras_status: row.extras_status || "none", agepack_status: agepackStatus });
   }
 
   // POST /api/checkout — proxy to the centralized mehyar-web Stripe checkout
@@ -1133,6 +1568,17 @@ async function handleApi(request, env, ctx) {
   if (path === "/api/upsell" && request.method === "POST") {
     const body = await request.json().catch(() => ({}));
     const id = String(body.id || "");
+    // FREE_MODE: the Age Progression Pack is free — claim it for any
+    // email-claimed generation, no payment token needed.
+    if (FREE_MODE) {
+      if (!/^[0-9a-f]{32}$/.test(id)) return json({ ok: false, error: "bad_request" }, 400);
+      await ensureFunnelColumns(db);
+      const grow = await db.prepare("SELECT email, agepack_status FROM generations WHERE id=?").bind(id).first();
+      if (!grow) return json({ ok: false, error: "unknown_id" }, 404);
+      if (!grow.email) return json({ ok: false, error: "email_required" }, 403);
+      if (await claimAgepack(db, id)) ctx.waitUntil(runAgepack(env, id));
+      return json({ ok: true, free: true, agepack_status: "processing" });
+    }
     const token = String(body.token || "").slice(0, 128);
     if (!/^[0-9a-f]{32}$/.test(id) || !/^[0-9a-f]{64}$/.test(token))
       return json({ ok: false, error: "bad_request" }, 400);
@@ -1280,13 +1726,15 @@ async function handleApi(request, env, ctx) {
     const row = await db
       .prepare(
         "SELECT access_token, agepack_token, extras_status, extras_json, " +
-          "agepack_status, agepack_json, bump_paid FROM generations WHERE id=?"
+          "agepack_status, agepack_json, bump_paid, email, free_claimed FROM generations WHERE id=?"
       )
       .bind(m[1])
       .first();
+    const freeOk = FREE_MODE && row && !!row.email;
     const tokenOk =
       row &&
-      ((row.access_token && row.access_token === token) ||
+      (freeOk ||
+        (row.access_token && row.access_token === token) ||
         (row.agepack_token && row.agepack_token === token));
     if (!tokenOk) return json({ ok: false, error: "locked" }, 403);
     let items = [];
@@ -1295,8 +1743,8 @@ async function handleApi(request, env, ctx) {
     } catch {
       /* keep empty */
     }
-    const bumpPaid = Number(row.bump_paid) === 1;
-    const agepackBought = !!(row.agepack_token || (row.agepack_status && row.agepack_status !== "none"));
+    const bumpPaid = Number(row.bump_paid) === 1 || freeOk;
+    const agepackBought = freeOk || !!(row.agepack_token || (row.agepack_status && row.agepack_status !== "none"));
     let agepackItems = [];
     try {
       agepackItems = JSON.parse(row.agepack_json || "[]");
@@ -1353,19 +1801,21 @@ async function handleApi(request, env, ctx) {
     await ensureFunnelColumns(db);
     const row = await db
       .prepare(
-        "SELECT access_token, agepack_token, bump_paid, agepack_status FROM generations WHERE id=?"
+        "SELECT access_token, agepack_token, bump_paid, agepack_status, email FROM generations WHERE id=?"
       )
       .bind(m[1])
       .first();
+    const freeOk = FREE_MODE && row && !!row.email;
     const tokenOk =
       row &&
-      ((row.access_token && row.access_token === token) ||
+      (freeOk ||
+        (row.access_token && row.access_token === token) ||
         (row.agepack_token && row.agepack_token === token));
     if (!tokenOk) return json({ ok: false, error: "locked" }, 403);
     const kind = m[2];
-    if ((kind === "v3" || kind === "v4") && Number(row.bump_paid) !== 1)
+    if ((kind === "v3" || kind === "v4") && Number(row.bump_paid) !== 1 && !freeOk)
       return json({ ok: false, error: "missing" }, 404);
-    if (kind[0] === "a" && kind !== "age5" && kind !== "age15" && !row.agepack_token)
+    if (kind[0] === "a" && kind !== "age5" && kind !== "age15" && !row.agepack_token && !freeOk)
       return json({ ok: false, error: "missing" }, 404);
     const obj = await env.BABYPEEK_R2.get(`g/${m[1]}/${kind}.jpg`);
     if (!obj) return json({ ok: false, error: "missing" }, 404);
@@ -1402,7 +1852,7 @@ async function handleApi(request, env, ctx) {
   // identifiers. Lets the page gate seasonal copy on HALLOWEEN_MODE without
   // a second deploy of the static assets when the flag flips.
   if (path === "/api/config" && request.method === "GET") {
-    return json({ ok: true, halloween: HALLOWEEN_MODE });
+    return json({ ok: true, halloween: HALLOWEEN_MODE, free_mode: FREE_MODE, freemium: true, free_uses: gateFreeUses(env) });
   }
 
   // GET /api/unsubscribe?token=… — one-click unsubscribe confirm page.
@@ -1467,6 +1917,159 @@ async function handleApi(request, env, ctx) {
       );
     }
     return json({ ok: true, unsubscribed: changed });
+  }
+
+  // ── FREEMIUM GATE ROUTES (2026-12-03) ────────────────────────────────
+  // GET /api/oauth/google?next=/ — start of the fleet Google sign-in
+  // (authorization-code flow + PKCE on the ONE shared client). Fail
+  // closed: without GOOGLE_CLIENT_SECRET in the worker env this returns
+  // 503 google_unavailable instead of a broken redirect.
+  if (path === "/api/oauth/google" && request.method === "GET") {
+    try {
+      if (!googleConfigured(env)) return json({ ok: false, error: "google_unavailable" }, 503);
+      const hub = env.BILLING_DB;
+      if (!hub) return json({ ok: false, error: "service_unavailable" }, 503);
+      await ensureGateTables(hub);
+      const state = randomB64url(32);
+      const verifier = randomB64url(32);
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+      const codeChallenge = b64urlEncode(new Uint8Array(digest));
+      await hub
+        .prepare(
+          "INSERT INTO product_oauth_states (state_hash, product, verifier, return_to, expires_at) VALUES (?, ?, ?, ?, ?)"
+        )
+        .bind(await sha256Hex(state), GATE_PRODUCT, verifier, safeNextPath(url.searchParams.get("next")), Date.now() + 600000)
+        .run();
+      const params = new URLSearchParams({
+        client_id: googleClientId(env),
+        redirect_uri: url.origin + "/api/oauth/google/callback",
+        response_type: "code",
+        scope: "openid email profile",
+        state,
+        code_challenge: codeChallenge,
+        code_challenge_method: "S256",
+        access_type: "online",
+        prompt: "select_account",
+      });
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: "https://accounts.google.com/o/oauth2/v2/auth?" + params.toString(),
+          "Set-Cookie": OAUTH_COOKIE + "=" + state + "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600",
+          "Cache-Control": "no-store",
+        },
+      });
+    } catch (e) {
+      console.error("oauth/google start error", e && e.message);
+      return json({ ok: false, error: "oauth_start_failed" }, 500);
+    }
+  }
+
+  // GET /api/oauth/google/callback — verifies state (cookie + stored row,
+  // single-use), exchanges the code (PKCE), verifies the ID token against
+  // Google's JWKS, upserts the identity (the sign-in IS the capture),
+  // mints the persistent session, redirects back.
+  if (path === "/api/oauth/google/callback" && request.method === "GET") {
+    const origin = url.origin;
+    const fail = (reason) =>
+      new Response(null, {
+        status: 302,
+        headers: {
+          Location: origin + "/?signin=" + encodeURIComponent(reason),
+          "Set-Cookie": OAUTH_COOKIE + "=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
+          "Cache-Control": "no-store",
+        },
+      });
+    try {
+      if (!googleConfigured(env)) return fail("unavailable");
+      const hub = env.BILLING_DB;
+      if (!hub) return fail("unavailable");
+      await ensureGateTables(hub);
+      const state = url.searchParams.get("state") || "";
+      const code = url.searchParams.get("code") || "";
+      const cookieState = parseCookies(request)[OAUTH_COOKIE] || "";
+      if (!state || !code || !cookieState || state !== cookieState) return fail("state");
+      const stateHash = await sha256Hex(state);
+      const row = await hub
+        .prepare("SELECT verifier, return_to, expires_at FROM product_oauth_states WHERE state_hash = ? AND product = ?")
+        .bind(stateHash, GATE_PRODUCT)
+        .first();
+      if (!row || Date.now() > Number(row.expires_at)) return fail("state");
+      await hub.prepare("DELETE FROM product_oauth_states WHERE state_hash = ?").bind(stateHash).run();
+      const tokenBody = new URLSearchParams({
+        client_id: googleClientId(env),
+        code,
+        code_verifier: String(row.verifier),
+        redirect_uri: origin + "/api/oauth/google/callback",
+        grant_type: "authorization_code",
+      });
+      tokenBody.set("client_secret", env.GOOGLE_CLIENT_SECRET);
+      const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: tokenBody,
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!tokenRes.ok) return fail("exchange");
+      const tokens = await tokenRes.json().catch(() => ({}));
+      if (!tokens.id_token) return fail("exchange");
+      const claims = await verifyGoogleIdToken(tokens.id_token, googleClientId(env));
+      const email = String(claims.email).trim().toLowerCase();
+      const name = claims.name ? String(claims.name).slice(0, 120) : null;
+      // The sign-in IS the capture.
+      await upsertIdentity(hub, email, name, claims.sub);
+      ctx.waitUntil(syncCentralContact(env, email, "google-signin"));
+      const rawSession = await createAccountSession(hub, email);
+      const next = safeNextPath(row.return_to);
+      const headers = new Headers({ Location: origin + next, "Cache-Control": "no-store" });
+      headers.append("Set-Cookie", sessionCookieHeader(rawSession, SESSION_TTL_MS / 1000));
+      headers.append("Set-Cookie", OAUTH_COOKIE + "=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0");
+      return new Response(null, { status: 302, headers });
+    } catch (e) {
+      console.error("oauth/google callback error", e && e.message);
+      return fail("failed");
+    }
+  }
+
+  // GET /api/auth/me — the one call the frontend needs for the auth bar +
+  // visible usage counter. Anonymous: { signed_in:false }.
+  if (path === "/api/auth/me" && request.method === "GET") {
+    try {
+      const hub = env.BILLING_DB;
+      if (!hub) return json({ signed_in: false, error: "service_unavailable" }, 503);
+      const session = await readAccountSession(request, env);
+      if (!session) return json({ signed_in: false });
+      const ent = await gateEntitlement(hub, env, session.email);
+      let name = null;
+      try {
+        const srow = await hub
+          .prepare("SELECT name FROM subscribers_global WHERE email = ? AND brand = ?")
+          .bind(session.email, GATE_BRAND)
+          .first();
+        if (srow && srow.name) name = String(srow.name);
+      } catch { /* name is cosmetic */ }
+      return json({
+        signed_in: true,
+        email: session.email,
+        name,
+        covered: ent.covered,
+        uses_used: ent.uses,
+        free_uses: ent.free_uses,
+        uses_left: ent.left,
+      });
+    } catch (e) {
+      console.error("auth/me error", e && e.message);
+      return json({ signed_in: false, error: "me_failed" }, 500);
+    }
+  }
+
+  // POST /api/auth/signout — deletes the server-side session row and
+  // clears the cookie: the session is invalid immediately.
+  if (path === "/api/auth/signout" && request.method === "POST") {
+    await destroyAccountSession(request, env);
+    const headers = new Headers({ "content-type": "application/json", "cache-control": "no-store" });
+    headers.append("Set-Cookie", clearSessionCookieHeader());
+    return new Response(JSON.stringify({ ok: true, signed_in: false }), { status: 200, headers });
   }
 
   return json({ ok: false, error: "not_found" }, 404);

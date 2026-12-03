@@ -1,4 +1,9 @@
-// BabyPeek frontend — upload → FREE portrait → deluxe pitch → $17 unlock → deluxe pack.
+// BabyPeek frontend — FREE SWEEP (2026-12-02): upload → free portrait →
+// email capture (free claim) → everything unlocked free: Deluxe extras,
+// Couple Pack variations and the Age Progression Pack. The legacy paid
+// checkout/upsell functions below stay in the file for past buyers'
+// return links (?token= / ?agepack_token=) but are no longer wired to
+// the main flow.
 (function () {
   "use strict";
   const $ = (id) => document.getElementById(id);
@@ -15,7 +20,7 @@
   let HALLOWEEN = false;
   let payMode = false; // true once a render completes in pay-mode (FREE_FIRST=false)
   function deluxePitchLede() {
-    const base = "Our AI dreamed up your baby from your two photos. Unlock the Deluxe Pack ($17 one-time) to reveal the full portrait in HD — plus 2 bonus variations and your baby at 5 & 15.";
+    const base = "Our AI dreamed up your baby from your two photos. Everything is included with this portrait: the full portrait in HD, 2 bonus variations, your baby at 5 & 15, the Couple Pack variations and the full Age Progression timeline — one click while you're signed in unlocks it all.";
     return HALLOWEEN ? base + " PLUS 3 Halloween costume looks 🎃." : base;
   }
   function applyHalloweenCopy() {
@@ -104,10 +109,108 @@
   bindPicker("photo1", "prev1", "up1", (b) => (photo1 = b));
   bindPicker("photo2", "prev2", "up2", (b) => (photo2 = b));
 
+  // ---- FREEMIUM GATE (2026-12-03) ----
+  // Sign in with Google gates the working surface. ME mirrors
+  // GET /api/auth/me: { signed_in, email, name, covered, uses_used,
+  // free_uses, uses_left }. The auth bar, the visible uses-left
+  // counter and the quiet paywall all render from it.
+  let ME = null;
+  function escapeHtml(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+  async function refreshMe() {
+    try {
+      const r = await fetch("/api/auth/me", { credentials: "same-origin" });
+      ME = r.ok ? await r.json() : { signed_in: false };
+    } catch { ME = { signed_in: false }; }
+    renderAuth();
+    return ME;
+  }
+  function renderAuth() {
+    const bar = $("auth-bar");
+    const strip = $("gate-strip");
+    const fd = $("btn-frontdoor");
+    const signedIn = !!(ME && ME.signed_in);
+    if (bar) {
+      if (!signedIn) {
+        bar.innerHTML = '<a class="top-cta" id="btn-signin" href="/api/oauth/google?next=/">Sign in with Google — Free</a>';
+      } else {
+        const who = escapeHtml(ME.name ? String(ME.name).split(" ")[0] : ME.email);
+        bar.innerHTML =
+          '<span class="auth-chip">👋 Hi, ' + who + "</span>" +
+          '<button type="button" class="auth-out" id="btn-signout">Sign out</button>';
+        $("btn-signout").addEventListener("click", async () => {
+          try { await fetch("/api/auth/signout", { method: "POST", credentials: "same-origin" }); } catch {}
+          location.reload();
+        });
+      }
+    }
+    if (fd) {
+      if (signedIn) { fd.textContent = "👶 Make My Baby — Free!"; fd.setAttribute("href", "#app"); }
+      else { fd.textContent = "👶 Meet Your Future Baby — Free!"; fd.setAttribute("href", "/api/oauth/google?next=/"); }
+    }
+    if (strip) {
+      strip.hidden = false;
+      if (!signedIn) {
+        strip.innerHTML = '🔒 <a href="/api/oauth/google?next=/">Sign in with Google</a> to generate — your first 2 portraits are free.';
+      } else if (ME.covered) {
+        strip.textContent = "💛 Portrait Pack active — unlimited portraits on your account.";
+      } else {
+        strip.textContent = "✨ " + ME.uses_left + " of " + ME.free_uses + " free portraits left";
+      }
+    }
+    const who2 = $("unlock-who");
+    if (who2) {
+      if (signedIn) { who2.hidden = false; who2.textContent = "Signed in as " + ME.email + " — one click, that's it."; }
+      else { who2.hidden = true; }
+    }
+  }
+  function showPaywall(d) {
+    const pw = $("paywall");
+    if (!pw) return;
+    pw.hidden = false;
+    pw.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (ME) { ME.uses_left = 0; if (d && d.uses_used != null) ME.uses_used = d.uses_used; }
+    renderAuth();
+  }
+  async function buyPack(plan, btn) {
+    const perr = $("paywall-error");
+    if (perr) perr.hidden = true;
+    if (!ME || !ME.signed_in) { location.href = "/api/oauth/google?next=/"; return; }
+    const buyGid = gid || localStorage.getItem(LS_GID);
+    btn.disabled = true;
+    try {
+      let data;
+      if (plan === "agepack") {
+        const r = await fetch("/api/checkout-agepack", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: buyGid, email: ME.email }),
+        });
+        data = await r.json().catch(() => ({}));
+      } else {
+        const r = await fetch("/api/checkout", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: buyGid, email: ME.email, bump: plan === "portrait-bump" }),
+        });
+        data = await r.json().catch(() => ({}));
+      }
+      const target = data && (data.checkout_url || data.url);
+      if (target) { location.href = target; return; }
+      throw new Error((data && data.error) || "checkout_failed");
+    } catch (e) {
+      btn.disabled = false;
+      if (perr) { perr.textContent = "Checkout didn't start — please try again in a moment."; perr.hidden = false; }
+    }
+  }
+  document.querySelectorAll("[data-buy]").forEach((b) => {
+    b.addEventListener("click", () => buyPack(b.getAttribute("data-buy"), b));
+  });
+
   // ---- generate ----
   let pollTimer = null;
   $("btn-generate").addEventListener("click", async () => {
     if (!photo1 || !photo2) return;
+    if (!ME || !ME.signed_in) { location.href = "/api/oauth/google?next=/"; return; }
     err("upload-error", "");
     show("view-loading");
     const msgs = [
@@ -148,21 +251,32 @@
         src = String(src).replace(/[^a-zA-Z0-9_.\-]/g, "").slice(0, 64);
         if (src) fd.append("src", src);
       } catch (e) { /* best-effort only */ }
-      const r = await fetch("/api/generate", { method: "POST", body: fd });
+      const r = await fetch("/api/generate", { method: "POST", body: fd, credentials: "same-origin" });
       const d = await r.json();
       if (!d.ok) {
-        if (d.error === "free_limit") {
-          clearInterval(msgTimer);
-          show("view-upload");
-          err("upload-error", "That's your free portrait for today 👶 — come back tomorrow, or unlock the Deluxe Pack below.");
+        clearInterval(msgTimer);
+        show("view-upload");
+        if (d.error === "signin_required") { location.href = "/api/oauth/google?next=/"; return; }
+        if (d.error === "paywall") { showPaywall(d); return; }
+        if (d.error === "account_daily_budget") {
+          err("upload-error", "That's a lot of babies for one day 👶 — your free portraits reset tomorrow.");
+          return;
+        }
+        if (d.error === "global_limit") {
+          err("upload-error", "BabyPeek is extra popular today — the free studio reopens tomorrow. 💛");
+          return;
+        }
+        if (d.error === "rate_limited") {
+          err("upload-error", "Whoa, slow down a touch — give it a minute and try again.");
           return;
         }
         throw new Error(d.error || "generate_failed");
       }
       gid = d.id;
       localStorage.setItem(LS_GID, gid);
+      if (ME && d.uses_left != null) { ME.uses_left = d.uses_left; ME.uses_used = (ME.free_uses || 2) - d.uses_left; renderAuth(); }
       // E18 verdict 2026-10-08: FREE_FIRST=false reverted the free-first
-      // ladder. d.free===false = pay-mode: show the blurred teaser + $17
+      // ladder. d.free===false = pay-mode: show the teaser + paid
       // unlock card (pre-E18 mechanic), not the free full portrait.
       const freeMode = d.free !== false;
       pollTimer = setInterval(async () => {
@@ -173,7 +287,7 @@
             // Free-first: the full portrait IS the render. Preload before
             // swapping views; a 404 means a legacy teaser-funnel row.
             // Pay-mode: the teaser (tiny hand, no face) is the taste —
-            // the full portrait unlocks after the $17 checkout.
+            // the full portrait unlocks after payment.
             const imgPath = freeMode ? "/api/free/" : "/api/teaser/";
             const probe = new Image();
             probe.onload = () => {
@@ -193,8 +307,7 @@
                 const shareRow = document.querySelector("#view-free .share-row");
                 if (shareRow) shareRow.hidden = true;
               }
-              const em = localStorage.getItem(LS_EMAIL);
-              if (em) $("email").value = em;
+              renderAuth();
               show("view-free");
               // Lead attribution (E16): free render completed = mid-funnel
               // conversion signal. Fires once per generation id.
@@ -255,7 +368,9 @@
     }
   });
 
-  // ---- unlock: email → centralized Stripe checkout ($17 Deluxe Pack + optional $9 bump) ----
+  // ---- free claim: signed-in session → everything unlocked free ----
+  // (2026-12-03 freemium gate: the verified Google identity replaced
+  // the typed email + consent form — one click, no fields.)
   // E18 10/8 verdict instrumentation: unlock-intent beacons. Fire-and-forget,
   // must never break the click path (wrapped, best-effort, no PII sent).
   function beaconIntent(kind) {
@@ -270,48 +385,40 @@
     } catch { /* best-effort */ }
   }
   $("btn-unlock").addEventListener("click", async () => {
-    const email = $("email").value.trim().toLowerCase();
-    if (!EMAIL_RE.test(email)) { err("teaser-error", "Please enter a valid email address."); return; }
     if (!gid) { err("teaser-error", "Something went wrong — please regenerate."); return; }
+    if (!ME || !ME.signed_in) { location.href = "/api/oauth/google?next=/"; return; }
     err("teaser-error", "");
     beaconIntent("unlock");
     const btn = $("btn-unlock");
     btn.disabled = true;
-    btn.textContent = "Opening secure checkout…";
-    // Order bump: the checkbox starts UNCHECKED (no pre-checked add-ons).
-    const bump = $("bump") && $("bump").checked === true;
-    const total = bump ? 26.0 : 17.0;
+    btn.textContent = "Unlocking everything — free…";
     try {
-      localStorage.setItem(LS_EMAIL, email);
-      localStorage.setItem("babypeek_bump", bump ? "1" : "0");
-      await fetch("/api/email", {
+      const r = await fetch("/api/free-claim", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id: gid, email }),
+        credentials: "same-origin",
+        body: JSON.stringify({ id: gid }),
       });
-      const r = await fetch("/api/checkout", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          id: gid,
-          email,
-          bump,
-          attribution: window.MSRC ? window.MSRC.get() : undefined,
-        }),
-      });
-      const d = await r.json();
-      if (!d.ok || !d.checkout_url) throw new Error(d.error || "checkout_failed");
-      try { window.fbq && fbq("track", "InitiateCheckout", { value: total, currency: "USD" }); } catch (e2) {}
-      window.location.href = d.checkout_url;
+      const d = await r.json().catch(() => ({}));
+      if (r.status === 401 || d.error === "signin_required") { location.href = "/api/oauth/google?next=/"; return; }
+      if (!r.ok || !d.ok) throw new Error(d.error || "claim_failed");
+      try { window.fbq && fbq("track", "Lead"); } catch (e2) {}
+      // Show the unlocked view: full portrait via the free path, extras
+      // (incl. Couple Pack + Age Progression) poll in token-free.
+      const src = "/api/free/" + gid;
+      $("full-img").src = src + "?t=" + Date.now();
+      $("btn-download").href = src + "?download=1";
+      show("view-unlocked");
+      pollExtras(gid, "");
     } catch (e) {
-      err("teaser-error", "Checkout hiccup — please try again in a moment.");
+      err("teaser-error", "That didn't go through — please try again in a moment.");
     } finally {
       btn.disabled = false;
-      btn.textContent = "Unlock deluxe — $17";
+      btn.textContent = "Unlock everything — free 🎁";
     }
   });
 
-  // ---- teaser CTA: scroll to the unlock card (same $17 checkout) ----
+  // ---- teaser CTA: scroll to the free unlock card ----
   const teaserBtn = $("btn-teaser-unlock");
   if (teaserBtn) {
     teaserBtn.addEventListener("click", () => {
@@ -321,7 +428,7 @@
     });
   }
 
-  // ---- Age Progression Pack upsell ($27, one-tap) ----
+  // ---- Age Progression Pack (free under FREE_MODE) ----
   // Offered once per generation, only when the upsell wasn't purchased.
   // "No thanks" is a real decline (remembered per generation) — no dark
   // patterns, no re-prompting.
@@ -345,52 +452,28 @@
   if (btnUpsellYes) {
     btnUpsellYes.addEventListener("click", async () => {
       if (!gid) return;
-      const token = deluxeToken || new URLSearchParams(window.location.search).get("token");
-      if (!token) { err("upsell-error", "Session expired — please unlock again from your email receipt."); return; }
       err("upsell-error", "");
       btnUpsellYes.disabled = true;
-      btnUpsellYes.textContent = "Adding…";
+      btnUpsellYes.textContent = "Adding — free…";
       try {
         const r = await fetch("/api/upsell", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ id: gid, token }),
+          body: JSON.stringify({ id: gid }),
         });
         const d = await r.json().catch(() => ({}));
-        if (d.ok) {
-          // One-tap charge done. The 4 age portraits generate in the
-          // background; the extras poll picks them up.
-          $("upsell-status").textContent = "🎬 Age Progression Pack added — dreaming up your baby at 1, 3, 10 & 20…";
-          $("upsell-status").hidden = false;
-          btnUpsellYes.hidden = true;
-          const noBtn = $("btn-upsell-no");
-          if (noBtn) noBtn.hidden = true;
-          try { window.fbq && fbq("track", "Purchase", { value: 27.0, currency: "USD" }); } catch (e2) {}
-          if (gid) { try { localStorage.setItem("babypeek_upsell_yes_" + gid, "1"); } catch {} }
-          return;
-        }
-        if (d.fallback) {
-          // Card needs the buyer present (or no saved card): regular
-          // hosted checkout for the upsell SKU.
-          const em = localStorage.getItem(LS_EMAIL) || "";
-          const cr = await fetch("/api/checkout-agepack", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ id: gid, email: em }),
-          });
-          const cd = await cr.json().catch(() => ({}));
-          if (cd.ok && cd.checkout_url) {
-            window.location.href = cd.checkout_url;
-            return;
-          }
-          throw new Error(cd.error || "checkout_failed");
-        }
-        throw new Error(d.error || "upsell_failed");
+        if (!d.ok) throw new Error(d.error || "agepack_failed");
+        $("upsell-status").textContent = "🎬 Age Progression Pack added free — dreaming up your baby at 1, 3, 10 & 20…";
+        $("upsell-status").hidden = false;
+        btnUpsellYes.hidden = true;
+        const noBtn = $("btn-upsell-no");
+        if (noBtn) noBtn.hidden = true;
+        if (!extrasTimer) pollExtras(gid, "");
       } catch (e) {
-        err("upsell-error", "That didn't go through — your card wasn't charged. Please try again.");
+        err("upsell-error", "That didn't go through — please try again.");
       } finally {
         btnUpsellYes.disabled = false;
-        btnUpsellYes.textContent = "Yes, add it — $27";
+        btnUpsellYes.textContent = "Yes, add it — free 🎁";
       }
     });
   }
@@ -429,7 +512,7 @@
     }
   }
 
-  // ---- return from Stripe: ?token= → redeem → deluxe pack ----
+  // ---- legacy paid return: ?token= → redeem → deluxe pack ----
   let extrasTimer = null;
   let teaserTimer = null; // E18 close fix: blurred age-progression teaser poll
   let teaserRetried = false, retryPolls = 0; // E18 fairness fix: client-driven single extras retry
@@ -450,28 +533,25 @@
   }
   function pollExtras(id, token) {
     const statusEl = $("extras-status");
+    let polls = 0;
     const tick = async () => {
+      polls++;
       try {
-        const s = await (await fetch("/api/extras/" + id + "?token=" + encodeURIComponent(token))).json();
-        if (s.ok && s.status === "ready" && s.items && s.items.length) {
-          clearInterval(extrasTimer); extrasTimer = null;
-          statusEl.textContent = "Your bonus portraits are here ✨";
+        const s = await (await fetch("/api/extras/" + id + "?token=" + encodeURIComponent(token || ""))).json();
+        if (s.ok && s.items && s.items.length) {
           renderExtras(s.items);
-          // Age Progression Pack upsell ($27): offer once, only when not
-          // already purchased/declined for this generation.
-          maybeShowUpsell(id, token, s.agepack);
-        } else if (s.ok && s.status === "error") {
-          clearInterval(extrasTimer); extrasTimer = null;
-          statusEl.textContent = "The bonus portraits stumbled — your portrait + HD download above are yours. Try the deluxe pack again in a bit.";
-        } else if (s.ok && s.agepack && s.agepack !== "none") {
-          // Upsell purchased meanwhile (e.g. fallback checkout): refresh the
-          // grid to include the age-progression portraits when ready.
-          if (s.agepack === "ready" && s.items && s.items.length) {
-            statusEl.textContent = "Your bonus portraits are here ✨";
-            renderExtras(s.items);
-          }
-          hideUpsell();
+          statusEl.textContent = "Your bonus portraits are here ✨";
         }
+        const extrasDone = s.ok && (s.status === "ready" || s.status === "error");
+        const ageDone = s.ok && (!s.agepack || s.agepack === "ready" || s.agepack === "error" || s.agepack === "none");
+        if ((extrasDone && ageDone && s.items && s.items.length) || polls > 40) {
+          clearInterval(extrasTimer); extrasTimer = null;
+          if (s.ok && s.status === "error" && !(s.items && s.items.length)) {
+            statusEl.textContent = "The bonus portraits stumbled — your portrait + HD download above are yours. Try again in a bit.";
+          }
+          return;
+        }
+        if (s.ok) statusEl.textContent = "Dreaming up your bonus portraits…";
       } catch { /* keep polling */ }
     };
     tick();
@@ -600,6 +680,16 @@
     });
   }
 
+  // Boot the gate: render the auth bar + counter from /api/auth/me, and
+  // surface a friendly note if a Google sign-in round-trip failed.
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get("signin")) {
+      err("upload-error", "Google sign-in didn't finish — tap Sign in and try once more. 💛");
+      history.replaceState(null, "", window.location.pathname);
+    }
+  } catch {}
+  refreshMe();
   redeemFromUrl();
   agepackFromUrl();
 })();
